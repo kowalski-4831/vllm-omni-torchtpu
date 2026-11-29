@@ -14,8 +14,6 @@
 # limitations under the License.
 """TPU static-shape bucketing patch for ``Qwen3OmniMoeAudioEncoder``.
 
-Fixes two TPU issues in pinned ``vllm-omni==0.32.0rc1``
-(``Qwen3OmniMoeAudioEncoder.forward``):
 1. Evaluates 100-frame window counts with integer division on CPU to avoid TPU
    float32 reciprocal rounding on exact multiples of 100 frames
    (see upstream ``vllm-omni#9010``).
