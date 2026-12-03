@@ -22,9 +22,12 @@
    ``(8, 16, 32, 64, 128)``, and compiles one fused TPU graph per bucket via
    ``torch.compile(..., backend="tpu", fullgraph=True, dynamic=False)``.
 
-TODO: retire the 0.32.0rc1 ``xfail`` test in ``test_qwen3_omni_components.py`` once
-vLLM-Omni is bumped to >= 0.33.0rc1 (vllm-omni#9010), and remove this module
-once upstream supports native static audio encoder bucketing on TPU (tracked
+TODO: when bumping vLLM-Omni to >= 0.33.0rc1 (vllm-omni#9010), retire the
+0.32.0rc1 ``xfail`` test in ``test_qwen3_omni_components.py`` and move this
+patch off ``Qwen3OmniMoeAudioEncoder.forward`` (which ``_process_audio_input``
+no longer calls on >= 0.33.0rc1) onto ``forward_with_encoder_metadata`` /
+``_process_audio_input`` or ``MMEncoderManager``. Remove this module once
+upstream supports native static audio encoder bucketing on TPU (tracked
 upstream in vllm-project/vllm-omni#7452 and vllm-project/vllm-omni#9566).
 """
 

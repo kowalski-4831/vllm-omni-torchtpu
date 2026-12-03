@@ -30,6 +30,7 @@ from vllm.model_executor.layers.attention import mm_encoder_attention
 from vllm.v1.attention.ops.vit_attn_wrappers import torch_sdpa_wrapper
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
     Qwen3OmniMoeAudioEncoder,
+    Qwen3OmniMoeThinkerForConditionalGeneration,
     _get_feat_extract_output_lengths,
 )
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS
@@ -415,3 +416,30 @@ def test_enforce_eager_controls_tpu_bucket_compilation(
     assert out.shape == (33, TINY_AUDIO_CONFIG.output_dim)
     assert compiled_buckets == ([] if enforce_eager else [8])
     assert sync_waits == [False]
+
+
+@torch.no_grad()
+def test_process_audio_input_uses_static_bucketing(
+    patched_audio_encoder: None,
+    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+) -> None:
+    """Guard against upstream _process_audio_input bypassing forward()."""
+    conv_shapes: list[tuple[int, ...]] = []
+    handle = tiny_audio_encoder.conv2d1.register_forward_pre_hook(
+        lambda _m, inp: conv_shapes.append(tuple(inp[0].shape))
+    )
+    try:
+        thinker_stub = SimpleNamespace(audio_tower=tiny_audio_encoder)
+        audio_input = {
+            "input_features": torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, 250),
+            "audio_feature_lengths": torch.tensor([250], dtype=torch.long),
+        }
+        outputs = Qwen3OmniMoeThinkerForConditionalGeneration._process_audio_input(
+            thinker_stub, audio_input
+        )
+    finally:
+        handle.remove()
+
+    assert conv_shapes == [(8, 1, TINY_AUDIO_CONFIG.num_mel_bins, 100)]
+    assert len(outputs) == 1
+    assert outputs[0].shape == (33, TINY_AUDIO_CONFIG.output_dim)
