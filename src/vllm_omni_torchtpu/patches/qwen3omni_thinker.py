@@ -129,19 +129,6 @@ def _validate_audio_window_config(
     return chunks_per_attn_window
 
 
-def _get_chunks_per_attn_window(encoder: Any, window_size: int, max_bucket: int) -> int:
-    """Return validated chunks per attention window, cached per encoder config."""
-    config_key = (window_size, encoder.n_window_infer, max_bucket)
-    cached = encoder.__dict__.get("_tpu_audio_window_config")
-    if cached is not None and cached[0] == config_key:
-        return cached[1]
-    chunks_per_attn_window = _validate_audio_window_config(
-        encoder, window_size, max_bucket
-    )
-    encoder._tpu_audio_window_config = (config_key, chunks_per_attn_window)
-    return chunks_per_attn_window
-
-
 def _compute_audio_chunk_metadata(
     encoder: Any, feature_lens: torch.Tensor, window_size: int
 ) -> tuple[list[int], list[int], list[int], int]:
@@ -401,7 +388,9 @@ def _padded_audio_forward(
     del aftercnn_lens
     window_size = self.n_window * 2
     max_bucket = _AUDIO_CHUNK_BUCKETS[-1]
-    chunks_per_attn_window = _get_chunks_per_attn_window(self, window_size, max_bucket)
+    chunks_per_attn_window = _validate_audio_window_config(
+        self, window_size, max_bucket
+    )
 
     feature_lens_list, chunk_nums, aftercnn_lens_list, tokens_per_chunk = (
         _compute_audio_chunk_metadata(self, feature_lens, window_size)
