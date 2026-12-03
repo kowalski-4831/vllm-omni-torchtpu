@@ -405,8 +405,8 @@ def _padded_audio_forward(
     # Upstream stages input_audio_features on TPU; moving to host once here lets
     # us pack static bucket tensors on CPU instead of keying TPU graphs on raw
     # mel frame counts.
-    # TODO: keep input_audio_features on host before audio encoding to eliminate
-    # the D2H round-trip.
+    # TODO(vllm-project/vllm-omni-torchtpu#72): keep input_audio_features on
+    # host before audio encoding to eliminate the D2H round-trip.
     feats_cpu = input_features.to(device="cpu", dtype=dtype)
     feats_u8_np = feats_cpu.detach().contiguous().view(torch.uint8).numpy()
     window_aftercnn = tokens_per_chunk * chunks_per_attn_window
