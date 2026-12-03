@@ -38,6 +38,10 @@ from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _padded_audio_forward,
     maybe_patch_qwen3_omni_thinker,
 )
+from vllm_omni_torchtpu.worker.tpu_ar_model_runner import (
+    _precompile_audio_encoder,
+    _reachable_audio_buckets,
+)
 
 AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
     num_mel_bins=128,
@@ -273,6 +277,53 @@ def test_audio_encoder_enforce_eager_on_tpu(
         out,
         reference,
         name="audio encoder eager (250 frames)",
+        max_rel_l2=END_TO_END_LIMITS[0],
+        max_abs=END_TO_END_LIMITS[1],
+    )
+
+
+@pytest.mark.parametrize(
+    ("max_audio_tokens", "expected_buckets", "probe_frames", "probe_bucket"),
+    [
+        (512, [8, 16, 32, 64], 250, 8),
+        (8192, [8, 16, 32, 64, 128], 12800, 128),
+    ],
+    ids=["budget_512", "budget_8192"],
+)
+@torch.no_grad()
+def test_audio_encoder_precompile_warms_reachable_buckets_on_tpu(
+    encoders,
+    monkeypatch: pytest.MonkeyPatch,
+    max_audio_tokens: int,
+    expected_buckets: list[int],
+    probe_frames: int,
+    probe_bucket: int,
+) -> None:
+    """Verify runner audio precompile warms reachable TPU buckets upfront."""
+    tpu, ref, _ = encoders
+    tracking = _TrackingBuckets()
+    monkeypatch.setattr(tpu, "_tpu_compiled_buckets", tracking)
+
+    buckets = _reachable_audio_buckets(tpu, max_audio_tokens)
+    _precompile_audio_encoder(tpu, buckets)
+    assert tracking.used == expected_buckets
+    assert sorted(tracking) == expected_buckets
+
+    compiled_fn_before = tracking[probe_bucket]
+    tracking.used.clear()
+    features = _make_mel_features(probe_frames)
+    ref_lens = torch.tensor([probe_frames], dtype=torch.long)
+    reference = ref(features, ref_lens).last_hidden_state
+    out = tpu(
+        features.to(device="tpu", dtype=torch.bfloat16),
+        torch.tensor([probe_frames], dtype=torch.long, device="tpu"),
+    )
+    assert tracking.used == [probe_bucket]
+    assert tracking[probe_bucket] is compiled_fn_before
+    assert_parity(
+        out,
+        reference,
+        name=f"precompiled audio encoder ({probe_frames} frames)",
         max_rel_l2=END_TO_END_LIMITS[0],
         max_abs=END_TO_END_LIMITS[1],
     )

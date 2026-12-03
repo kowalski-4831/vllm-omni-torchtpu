@@ -13,17 +13,31 @@
 # limitations under the License.
 """Unit tests for src/vllm_omni_torchtpu/worker/tpu_ar_model_runner.py."""
 
+from collections.abc import Iterator
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
+from transformers import Qwen3OmniMoeAudioEncoderConfig
+from vllm.model_executor.custom_op import CustomOp
+from vllm.model_executor.layers.attention import mm_encoder_attention
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.ops.vit_attn_wrappers import torch_sdpa_wrapper
 from vllm_omni.config import OmniModelConfig
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
+    Qwen3OmniMoeAudioEncoder,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-from vllm_omni_torchtpu.worker.tpu_ar_model_runner import TPUARModelRunner
+from tests.omni_test_utils import restore_class_attrs
+from vllm_omni_torchtpu.patches.qwen3omni_thinker import maybe_patch_qwen3_omni_thinker
+from vllm_omni_torchtpu.worker.tpu_ar_model_runner import (
+    TPUARModelRunner,
+    _reachable_audio_buckets,
+)
 
 
 def _stage_config(**fields: Any) -> OmniModelConfig:
@@ -297,3 +311,197 @@ def test_forward_model_supports_plain_vllm_models(
     out, aux = tpu_ar_model_runner.forward_model(ids, pos)
     assert out is expected_out
     assert aux is expected_aux
+
+
+_TINY_AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
+    num_mel_bins=128,
+    d_model=32,
+    encoder_layers=2,
+    encoder_attention_heads=4,
+    encoder_ffn_dim=64,
+    downsample_hidden_size=16,
+    output_dim=32,
+    n_window=50,
+    n_window_infer=400,
+)
+
+
+@pytest.fixture(scope="module")
+def tiny_audio_encoder(omni_ctx: None) -> Iterator[Qwen3OmniMoeAudioEncoder]:
+    """Build a tiny real Qwen3OmniMoeAudioEncoder running native ops on CPU."""
+    torch.manual_seed(0)
+    enc = Qwen3OmniMoeAudioEncoder(_TINY_AUDIO_CONFIG).eval()
+    for module in enc.modules():
+        if isinstance(module, CustomOp):
+            module._forward_method = module.forward_native
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(mm_encoder_attention, "vit_torch_sdpa_wrapper", torch_sdpa_wrapper)
+        yield enc
+
+
+@pytest.mark.parametrize(
+    ("max_audio_tokens", "expected"),
+    [
+        (0, ()),
+        (104, (8,)),
+        (105, (8, 16)),
+        (416, (8, 16, 32)),
+        (512, (8, 16, 32, 64)),
+        (832, (8, 16, 32, 64)),
+        (833, (8, 16, 32, 64, 128)),
+        (8192, (8, 16, 32, 64, 128)),
+    ],
+)
+def test_reachable_audio_buckets_respects_token_budget(
+    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+    max_audio_tokens: int,
+    expected: tuple[int, ...],
+) -> None:
+    assert _reachable_audio_buckets(tiny_audio_encoder, max_audio_tokens) == expected
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["standalone", "wrapped_stage0"])
+@pytest.mark.parametrize(
+    ("mm_budget_tokens", "max_model_len", "expected_buckets"),
+    [
+        (512, 8192, [8, 16, 32, 64]),
+        (None, 416, [8, 16, 32]),
+        (8192, 8192, [8, 16, 32, 64, 128]),
+    ],
+    ids=["mm_budget_512", "scheduler_cap_model_len_416", "all_5_buckets"],
+)
+@torch.no_grad()
+def test_capture_model_precompiles_reachable_audio_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+    wrapped: bool,
+    mm_budget_tokens: int | None,
+    max_model_len: int,
+    expected_buckets: list[int],
+) -> None:
+    events: list[str] = []
+    seen_buckets: list[int] = []
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "capture_model",
+        lambda self: events.append("super_capture"),
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.set_torch_threads_for_runtime",
+        lambda: events.append("set_threads"),
+    )
+
+    def _precompile_timed(label: str) -> Any:
+        events.append(f"timed:{label}")
+        return nullcontext()
+
+    mm_config = SimpleNamespace(get_limit_per_prompt=lambda _m: 1)
+    tpu_ar_model_runner._pp_is_first = True
+    tpu_ar_model_runner._precompile_timed = _precompile_timed
+    tpu_ar_model_runner.model_config = _stage_config(
+        max_model_len=max_model_len,
+        multimodal_config=mm_config,
+    )
+    tpu_ar_model_runner.mm_budget = (
+        SimpleNamespace(get_encoder_budget=lambda: mm_budget_tokens)
+        if mm_budget_tokens is not None
+        else None
+    )
+    tpu_ar_model_runner.scheduler_config = SimpleNamespace(
+        max_num_encoder_input_tokens=4096
+    )
+
+    with restore_class_attrs(
+        Qwen3OmniMoeAudioEncoder, ("forward", "_tpu_enforce_eager")
+    ):
+        maybe_patch_qwen3_omni_thinker(["Qwen3OmniMoeForConditionalGeneration"])
+        thinker = SimpleNamespace(audio_tower=tiny_audio_encoder)
+        tpu_ar_model_runner.model = (
+            SimpleNamespace(thinker=thinker) if wrapped else thinker
+        )
+        handle = tiny_audio_encoder.conv2d1.register_forward_pre_hook(
+            lambda _m, inp: seen_buckets.append(int(inp[0].shape[0]))
+        )
+        try:
+            tpu_ar_model_runner.capture_model()
+        finally:
+            handle.remove()
+
+    assert events == [
+        "super_capture",
+        "set_threads",
+        "timed:multimodal audio encoder",
+    ]
+    assert seen_buckets == expected_buckets
+
+
+@pytest.mark.parametrize(
+    "skip_reason",
+    [
+        "enforce_eager",
+        "not_pp_first",
+        "no_audio_encoder",
+        "talker_thinker_none",
+        "unpatched_audio_encoder",
+        "audio_disabled",
+        "zero_budget",
+    ],
+)
+@torch.no_grad()
+def test_capture_model_skips_audio_warmup_when_not_applicable(
+    monkeypatch: pytest.MonkeyPatch,
+    tpu_ar_model_runner: TPUARModelRunner,
+    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+    skip_reason: str,
+) -> None:
+    events: list[str] = []
+    seen_buckets: list[int] = []
+    monkeypatch.setattr(
+        TPUModelRunner,
+        "capture_model",
+        lambda self: events.append("super_capture"),
+    )
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.worker.tpu_ar_model_runner.set_torch_threads_for_runtime",
+        lambda: events.append("set_threads"),
+    )
+
+    mm_limit = 0 if skip_reason == "audio_disabled" else 1
+    mm_config = SimpleNamespace(get_limit_per_prompt=lambda _m: mm_limit)
+    tpu_ar_model_runner.enforce_eager = skip_reason == "enforce_eager"
+    tpu_ar_model_runner._pp_is_first = skip_reason != "not_pp_first"
+    tpu_ar_model_runner._precompile_timed = lambda _label: nullcontext()
+    tpu_ar_model_runner.model_config = _stage_config(
+        max_model_len=8192,
+        multimodal_config=mm_config,
+    )
+    budget = 0 if skip_reason == "zero_budget" else 2048
+    tpu_ar_model_runner.mm_budget = SimpleNamespace(get_encoder_budget=lambda: budget)
+    tpu_ar_model_runner.scheduler_config = SimpleNamespace(
+        max_num_encoder_input_tokens=4096
+    )
+
+    with restore_class_attrs(
+        Qwen3OmniMoeAudioEncoder, ("forward", "_tpu_enforce_eager")
+    ):
+        if skip_reason != "unpatched_audio_encoder":
+            maybe_patch_qwen3_omni_thinker(["Qwen3OmniMoeForConditionalGeneration"])
+        if skip_reason == "no_audio_encoder":
+            tpu_ar_model_runner.model = SimpleNamespace()
+        elif skip_reason == "talker_thinker_none":
+            tpu_ar_model_runner.model = SimpleNamespace(thinker=None)
+        else:
+            tpu_ar_model_runner.model = SimpleNamespace(
+                thinker=SimpleNamespace(audio_tower=tiny_audio_encoder)
+            )
+        handle = tiny_audio_encoder.conv2d1.register_forward_pre_hook(
+            lambda _m, inp: seen_buckets.append(int(inp[0].shape[0]))
+        )
+        try:
+            tpu_ar_model_runner.capture_model()
+        finally:
+            handle.remove()
+
+    assert events == ["super_capture"]
+    assert seen_buckets == []

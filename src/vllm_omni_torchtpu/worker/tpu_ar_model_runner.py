@@ -17,13 +17,18 @@ from typing import Any
 
 import torch
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import set_torch_threads_for_runtime
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.worker.omni_connector_model_runner_mixin import (
     OmniConnectorModelRunnerMixin,
     needs_omni_connector,
 )
+from vllm_torchtpu.utils import synchronize_tensors
 
 from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+    _AUDIO_CHUNK_BUCKETS,
+    _padded_audio_forward,
     maybe_patch_qwen3_omni_thinker,
 )
 from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
@@ -33,6 +38,55 @@ from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
 # vLLM-Omni models set them in ``__init__``: the Qwen3-Omni thinker sets both
 # to False, the talker sets both to True.
 _UNSUPPORTED_HOOK_FLAGS = ("has_preprocess", "has_postprocess")
+
+
+def _get_audio_encoder(model: Any) -> Any | None:
+    """Return the Thinker audio encoder if present on ``model`` or ``model.thinker``."""
+    thinker = getattr(model, "thinker", None)
+    target = thinker if thinker is not None else model
+    return getattr(target, "audio_tower", None)
+
+
+def _reachable_audio_buckets(
+    audio_tower: Any, max_audio_tokens: int
+) -> tuple[int, ...]:
+    """Return static audio buckets reachable within ``max_audio_tokens``."""
+    if max_audio_tokens <= 0:
+        return ()
+    window_size = audio_tower.n_window * 2
+    tokens_per_chunk = int(
+        torch.as_tensor(
+            audio_tower._get_cnn_output_lengths(
+                torch.tensor([window_size], dtype=torch.long, device="cpu")
+            )
+        ).item()
+    )
+    if tokens_per_chunk <= 0:
+        return _AUDIO_CHUNK_BUCKETS
+    max_chunks = cdiv(max_audio_tokens, tokens_per_chunk)
+    last_bucket = next(
+        (b for b in _AUDIO_CHUNK_BUCKETS if max_chunks <= b),
+        _AUDIO_CHUNK_BUCKETS[-1],
+    )
+    return tuple(b for b in _AUDIO_CHUNK_BUCKETS if b <= last_bucket)
+
+
+@torch.no_grad()
+def _precompile_audio_encoder(audio_tower: Any, buckets: tuple[int, ...]) -> None:
+    """Warm each static audio encoder bucket with zero host-side mel features."""
+    dtype = audio_tower.conv2d1.weight.dtype
+    window_size = audio_tower.n_window * 2
+    for bucket_chunks in buckets:
+        num_frames = bucket_chunks * window_size
+        dummy_feats = torch.zeros(
+            (audio_tower.num_mel_bins, num_frames),
+            device="cpu",
+            dtype=dtype,
+        )
+        dummy_lens = torch.tensor([num_frames], device="cpu", dtype=torch.long)
+        out = audio_tower(dummy_feats, dummy_lens)
+        if out.device.type == "tpu":
+            synchronize_tensors(out)
 
 
 class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
@@ -93,6 +147,43 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
                 "talker's multi-token prediction), which TPUARModelRunner does not "
                 "run yet."
             )
+
+    def capture_model(self) -> None:
+        """Precompile backbone and reachable static audio encoder buckets on TPU.
+
+        Warms only the patched audio encoder buckets when an audio encoder is
+        present on the loaded stage model (skipping Talker and non-audio stages
+        automatically). Text embeddings and the decoder backbone are already
+        precompiled by ``super().capture_model()``.
+        """
+        super().capture_model()
+        if self.enforce_eager or not self._pp_is_first:
+            return
+        audio_tower = _get_audio_encoder(self.model)
+        if audio_tower is None or getattr(audio_tower, "_tpu_enforce_eager", False):
+            return
+        forward_fn = getattr(audio_tower.forward, "__func__", audio_tower.forward)
+        if forward_fn is not _padded_audio_forward:
+            return
+        mm_config = getattr(self.model_config, "multimodal_config", None)
+        if mm_config is not None and mm_config.get_limit_per_prompt("audio") == 0:
+            return
+        max_audio_tokens = (
+            self.mm_budget.get_encoder_budget()
+            if self.mm_budget is not None
+            else self.scheduler_config.max_num_encoder_input_tokens
+        )
+        max_model_len = getattr(self.model_config, "max_model_len", None)
+        if max_model_len is not None:
+            max_audio_tokens = min(max_audio_tokens, max_model_len)
+        buckets = _reachable_audio_buckets(audio_tower, max_audio_tokens)
+        if not buckets:
+            return
+        # TODO: remove once vllm-torchtpu-core includes vllm-torchtpu#2823
+        # (which moves runtime thread setup into TPUWorker.load_model).
+        set_torch_threads_for_runtime()
+        with self._precompile_timed("multimodal audio encoder"):
+            _precompile_audio_encoder(audio_tower, buckets)
 
     def forward_model(
         self,
