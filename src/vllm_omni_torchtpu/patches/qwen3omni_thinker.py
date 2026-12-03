@@ -22,13 +22,19 @@
    ``(8, 16, 32, 64, 128)``, and compiles one fused TPU graph per bucket via
    ``torch.compile(..., backend="tpu", fullgraph=True, dynamic=False)``.
 
-TODO: when bumping vLLM-Omni to >= 0.33.0rc1 (vllm-omni#9010), retire the
-0.32.0rc1 ``xfail`` test in ``test_qwen3_omni_components.py`` and move this
-patch off ``Qwen3OmniMoeAudioEncoder.forward`` (which ``_process_audio_input``
-no longer calls on >= 0.33.0rc1) onto ``forward_with_encoder_metadata`` /
-``_process_audio_input`` or ``MMEncoderManager``. Remove this module once
-upstream supports native static audio encoder bucketing on TPU (tracked
-upstream in vllm-project/vllm-omni#7452 and vllm-project/vllm-omni#9566).
+Limitations:
+    Batches where every clip is shorter than one full chunk (``< 2 * n_window``
+    = 100 frames, i.e. ``< 1 s``) are zero-padded to 100 frames before
+    ``conv2d1..conv2d3``, whereas upstream keeps the conv input width equal to
+    the longest clip. Non-zero conv biases at padded positions leak into the
+    trailing conv receptive field for most sub-100 lengths (e.g. 0.5 s / 50
+    frames on ``Qwen3-Omni-30B-A3B-Instruct`` gives ``max_abs=4.24e-2``,
+    ``rel_l2=0.358`` vs. upstream; 79, 99, and all ``>= 100``-frame batches
+    match bit-exact because upstream also pads partial chunks to 100 frames).
+    TPU keeps static 100-frame chunks for ``< 1 s`` clips to avoid per-length
+    XLA recompiles.
+
+TODO(vllm-project/vllm-omni-torchtpu#73): update or retire on vLLM-Omni >= 0.33.0rc1.
 """
 
 from __future__ import annotations
@@ -85,11 +91,10 @@ def _pad_cu_seqlens(
     segment id in ``TpuMMEncoderAttention``.
     """
     pad_len = _CU_SEQLENS_BLOCK_SIZE - len(cu_cpu)
-    if pad_len < 0 or (pad_len == 0 and cu_cpu[-1] < padded_total):
-        raise ValueError(
-            f"cu_seqlens length ({len(cu_cpu)}) exceeds fixed "
-            f"_CU_SEQLENS_BLOCK_SIZE ({_CU_SEQLENS_BLOCK_SIZE})."
-        )
+    assert pad_len > 0 or (pad_len == 0 and cu_cpu[-1] == padded_total), (
+        f"cu_seqlens length ({len(cu_cpu)}) exceeds fixed "
+        f"_CU_SEQLENS_BLOCK_SIZE ({_CU_SEQLENS_BLOCK_SIZE})."
+    )
     return torch.tensor(
         cu_cpu + [padded_total] * pad_len, dtype=torch.int32, device="cpu"
     ).to(device=device)
@@ -121,6 +126,19 @@ def _validate_audio_window_config(
             f"{chunks_per_attn_window}), exceeding _CU_SEQLENS_BLOCK_SIZE "
             f"({_CU_SEQLENS_BLOCK_SIZE})."
         )
+    return chunks_per_attn_window
+
+
+def _get_chunks_per_attn_window(encoder: Any, window_size: int, max_bucket: int) -> int:
+    """Return validated chunks per attention window, cached per encoder config."""
+    config_key = (window_size, encoder.n_window_infer, max_bucket)
+    cached = encoder.__dict__.get("_tpu_audio_window_config")
+    if cached is not None and cached[0] == config_key:
+        return cached[1]
+    chunks_per_attn_window = _validate_audio_window_config(
+        encoder, window_size, max_bucket
+    )
+    encoder._tpu_audio_window_config = (config_key, chunks_per_attn_window)
     return chunks_per_attn_window
 
 
@@ -383,9 +401,7 @@ def _padded_audio_forward(
     del aftercnn_lens
     window_size = self.n_window * 2
     max_bucket = _AUDIO_CHUNK_BUCKETS[-1]
-    chunks_per_attn_window = _validate_audio_window_config(
-        self, window_size, max_bucket
-    )
+    chunks_per_attn_window = _get_chunks_per_attn_window(self, window_size, max_bucket)
 
     feature_lens_list, chunk_nums, aftercnn_lens_list, tokens_per_chunk = (
         _compute_audio_chunk_metadata(self, feature_lens, window_size)

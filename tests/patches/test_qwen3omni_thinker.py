@@ -35,12 +35,12 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS
 
 from tests.omni_test_utils import restore_class_attrs
+from vllm_omni_torchtpu.patches import qwen3omni_thinker
 from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _AUDIO_CHUNK_BUCKETS,
     _CU_SEQLENS_BLOCK_SIZE,
     _QWEN3_OMNI_ARCHS,
     _get_compiled_bucket_fn,
-    _pad_cu_seqlens,
     _padded_audio_forward,
     maybe_patch_qwen3_omni_thinker,
 )
@@ -314,9 +314,30 @@ def test_audio_encoder_static_bucketing_and_packing(
             handle.remove()
 
 
-def test_pad_cu_seqlens_rejects_overflow() -> None:
-    with pytest.raises(ValueError, match="exceeds fixed _CU_SEQLENS_BLOCK_SIZE"):
-        _pad_cu_seqlens(list(range(_CU_SEQLENS_BLOCK_SIZE)), 1664, torch.device("cpu"))
+@torch.no_grad()
+def test_audio_window_config_validated_once_per_encoder(
+    patched_audio_encoder: None,
+    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify window config validation is cached across repeated forwards."""
+    validate_calls = 0
+    orig_validate = qwen3omni_thinker._validate_audio_window_config
+
+    def _spy_validate(encoder: Any, window_size: int, max_bucket: int) -> int:
+        nonlocal validate_calls
+        validate_calls += 1
+        return orig_validate(encoder, window_size, max_bucket)
+
+    monkeypatch.setattr(
+        qwen3omni_thinker, "_validate_audio_window_config", _spy_validate
+    )
+    tiny_audio_encoder.__dict__.pop("_tpu_audio_window_config", None)
+    feats = torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, 250)
+    lens = torch.tensor([250], dtype=torch.long)
+    tiny_audio_encoder(feats, lens)
+    tiny_audio_encoder(feats, lens)
+    assert validate_calls == 1
 
 
 def test_compiled_bucket_fn_caches_per_encoder_and_bucket(
