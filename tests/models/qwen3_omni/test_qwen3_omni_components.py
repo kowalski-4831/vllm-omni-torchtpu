@@ -246,3 +246,33 @@ def test_audio_encoder_empty_inputs_on_tpu(encoders, clip_lengths: list[int]) ->
     assert out.device.type == "tpu"
     assert out.dtype == torch.bfloat16
     assert out.shape == (0, AUDIO_CONFIG.output_dim)
+
+
+@torch.no_grad()
+def test_audio_encoder_enforce_eager_on_tpu(
+    encoders,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify enforce_eager=True skips bucket compilation while preserving parity."""
+    tpu, ref, _ = encoders
+    features = _make_mel_features(250)
+    ref_lens = torch.tensor([250], dtype=torch.long)
+    reference = ref(features, ref_lens).last_hidden_state
+
+    monkeypatch.setattr(Qwen3OmniMoeAudioEncoder, "_tpu_enforce_eager", True)
+    monkeypatch.setattr(tpu, "_tpu_compiled_buckets", {})
+
+    feats_tpu = features.to(device="tpu", dtype=torch.bfloat16)
+    feature_lens = torch.tensor([250], dtype=torch.long, device="tpu")
+    out = tpu(feats_tpu, feature_lens)
+
+    assert out.device.type == "tpu"
+    assert out.shape == (33, AUDIO_CONFIG.output_dim)
+    assert tpu._tpu_compiled_buckets == {}
+    assert_parity(
+        out,
+        reference,
+        name="audio encoder eager (250 frames)",
+        max_rel_l2=END_TO_END_LIMITS[0],
+        max_abs=END_TO_END_LIMITS[1],
+    )

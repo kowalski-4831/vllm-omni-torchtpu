@@ -19,7 +19,6 @@ from collections.abc import Iterator
 from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -40,11 +39,9 @@ from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _AUDIO_CHUNK_BUCKETS,
     _CU_SEQLENS_BLOCK_SIZE,
     _QWEN3_OMNI_ARCHS,
-    _build_bucket_inputs,
     _get_compiled_bucket_fn,
     _pad_cu_seqlens,
     _padded_audio_forward,
-    _run_static_bucket_pass,
     maybe_patch_qwen3_omni_thinker,
 )
 
@@ -63,6 +60,10 @@ TINY_AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
     n_window=50,
     n_window_infer=400,
 )
+
+
+def _forbid_module_cpu(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("Unexpected Module.cpu() host mutation")
 
 
 @pytest.fixture(autouse=True)
@@ -86,9 +87,8 @@ def tiny_audio_encoder(omni_ctx: None) -> Iterator[Qwen3OmniMoeAudioEncoder]:
     for module in enc.modules():
         if isinstance(module, CustomOp):
             module._forward_method = module.forward_native
-    with patch.object(
-        mm_encoder_attention, "vit_torch_sdpa_wrapper", torch_sdpa_wrapper
-    ):
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(mm_encoder_attention, "vit_torch_sdpa_wrapper", torch_sdpa_wrapper)
         yield enc
 
 
@@ -137,6 +137,7 @@ def test_patch_application_is_idempotent(architectures: list[str]) -> None:
 def test_forward_evaluates_feature_lens_on_cpu(
     patched_audio_encoder: None,
     tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen_probe_devices: list[str] = []
     orig_cnn_lens = tiny_audio_encoder._get_cnn_output_lengths
@@ -147,10 +148,8 @@ def test_forward_evaluates_feature_lens_on_cpu(
 
     lens_device = "tpu" if torch.accelerator.is_available() else "cpu"
     lens = torch.tensor([800], dtype=torch.long, device=lens_device)
-    with patch.object(
-        tiny_audio_encoder, "_get_cnn_output_lengths", side_effect=_spy_cnn_lens
-    ):
-        out = tiny_audio_encoder(torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, 800), lens)
+    monkeypatch.setattr(tiny_audio_encoder, "_get_cnn_output_lengths", _spy_cnn_lens)
+    out = tiny_audio_encoder(torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, 800), lens)
     assert seen_probe_devices == ["cpu"]
     assert out.shape == (104, TINY_AUDIO_CONFIG.output_dim)
 
@@ -181,14 +180,13 @@ def test_empty_audio_inputs_derive_output_dim_from_proj2(
 def test_invalid_attention_window_config_raises_value_error(
     patched_audio_encoder: None,
     tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+    monkeypatch: pytest.MonkeyPatch,
     n_window_infer: int,
     match: str,
 ) -> None:
     lens = torch.tensor([800], dtype=torch.long)
-    with (
-        patch.object(tiny_audio_encoder, "n_window_infer", n_window_infer),
-        pytest.raises(ValueError, match=match),
-    ):
+    monkeypatch.setattr(tiny_audio_encoder, "n_window_infer", n_window_infer)
+    with pytest.raises(ValueError, match=match):
         tiny_audio_encoder(torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, 800), lens)
 
 
@@ -253,6 +251,7 @@ def test_malformed_input_features_raises_value_error(
 def test_audio_encoder_static_bucketing_and_packing(
     patched_audio_encoder: None,
     tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+    monkeypatch: pytest.MonkeyPatch,
     clip_lens: list[int],
     expected_buckets: list[int],
     expected_cu_prefixes: list[list[int]],
@@ -274,48 +273,42 @@ def test_audio_encoder_static_bucketing_and_packing(
         layer.register_forward_pre_hook(_record_layer)
         for layer in tiny_audio_encoder.layers
     )
+    monkeypatch.setattr(nn.Module, "cpu", _forbid_module_cpu)
     try:
-        with patch.object(
-            nn.Module,
-            "cpu",
-            side_effect=AssertionError("Unexpected Module.cpu() host mutation"),
-        ):
-            # Strided slice exercises the non-contiguous input_features path too.
-            total_frames = sum(clip_lens)
-            feats = torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, total_frames * 2)[
-                :, ::2
-            ]
-            assert not feats.is_contiguous()
-            lens = torch.tensor(clip_lens, dtype=torch.long)
-            aftercnn = _get_feat_extract_output_lengths(lens)
-            out = tiny_audio_encoder(feats, lens, aftercnn)
+        # Strided slice exercises the non-contiguous input_features path too.
+        total_frames = sum(clip_lens)
+        feats = torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, total_frames * 2)[:, ::2]
+        assert not feats.is_contiguous()
+        lens = torch.tensor(clip_lens, dtype=torch.long)
+        aftercnn = _get_feat_extract_output_lengths(lens)
+        out = tiny_audio_encoder(feats, lens, aftercnn)
 
-            assert out.shape == (
-                int(aftercnn.sum().item()),
-                TINY_AUDIO_CONFIG.output_dim,
-            )
-            assert seen_conv_batch_sizes == expected_buckets
-            num_layers = len(tiny_audio_encoder.layers)
-            expected_seq_lens = [
-                b * 13 for b in expected_buckets for _ in range(num_layers)
-            ]
-            assert seen_layer_seq_lens == expected_seq_lens
-            pass_cu_seqlens = seen_cu_seqlens[::num_layers]
-            for layer_idx in range(1, num_layers):
-                assert pass_cu_seqlens == seen_cu_seqlens[layer_idx::num_layers]
-            assert len(pass_cu_seqlens) == len(expected_cu_prefixes)
-            for bucket, cu, expected_prefix in zip(
-                expected_buckets, pass_cu_seqlens, expected_cu_prefixes, strict=True
-            ):
-                padded_total = bucket * 13
-                assert len(cu) == _CU_SEQLENS_BLOCK_SIZE
-                assert cu[: len(expected_prefix)] == expected_prefix
-                # Trailing padding uses padded_total so segment lengths stay
-                # non-negative and sum to padded_total for CPU/native SDPA.
-                assert cu[-1] == padded_total
-                diffs = [b_end - b_start for b_start, b_end in pairwise(cu)]
-                assert all(d >= 0 for d in diffs)
-                assert sum(diffs) == padded_total
+        assert out.shape == (
+            int(aftercnn.sum().item()),
+            TINY_AUDIO_CONFIG.output_dim,
+        )
+        assert seen_conv_batch_sizes == expected_buckets
+        num_layers = len(tiny_audio_encoder.layers)
+        expected_seq_lens = [
+            b * 13 for b in expected_buckets for _ in range(num_layers)
+        ]
+        assert seen_layer_seq_lens == expected_seq_lens
+        pass_cu_seqlens = seen_cu_seqlens[::num_layers]
+        for layer_idx in range(1, num_layers):
+            assert pass_cu_seqlens == seen_cu_seqlens[layer_idx::num_layers]
+        assert len(pass_cu_seqlens) == len(expected_cu_prefixes)
+        for bucket, cu, expected_prefix in zip(
+            expected_buckets, pass_cu_seqlens, expected_cu_prefixes, strict=True
+        ):
+            padded_total = bucket * 13
+            assert len(cu) == _CU_SEQLENS_BLOCK_SIZE
+            assert cu[: len(expected_prefix)] == expected_prefix
+            # Trailing padding uses padded_total so segment lengths stay
+            # non-negative and sum to padded_total for CPU/native SDPA.
+            assert cu[-1] == padded_total
+            diffs = [b_end - b_start for b_start, b_end in pairwise(cu)]
+            assert all(d >= 0 for d in diffs)
+            assert sum(diffs) == padded_total
     finally:
         for handle in handles:
             handle.remove()
@@ -348,74 +341,6 @@ def test_compiled_bucket_fn_caches_per_encoder_and_bucket(
     finally:
         if hasattr(tiny_audio_encoder, "_tpu_compiled_buckets"):
             delattr(tiny_audio_encoder, "_tpu_compiled_buckets")
-
-
-@pytest.mark.parametrize("enforce_eager", [False, True])
-@torch.no_grad()
-def test_enforce_eager_controls_tpu_bucket_compilation(
-    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
-    enforce_eager: bool,
-) -> None:
-    """Verify TPU path compiles unless enforce_eager is set, and always flushes."""
-    assert maybe_patch_qwen3_omni_thinker(THINKER_ARCHS, enforce_eager=enforce_eager)
-    compiled_buckets: list[int] = []
-    sync_waits: list[bool] = []
-    real_conv2d1 = tiny_audio_encoder.conv2d1
-
-    class _TpuDeviceConvProxy(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.weight = SimpleNamespace(
-                device=SimpleNamespace(type="tpu"),
-                dtype=real_conv2d1.weight.dtype,
-            )
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return real_conv2d1(x)
-
-    def _fake_get_compiled(enc: Any, bucket_chunks: int) -> Any:
-        compiled_buckets.append(bucket_chunks)
-        return lambda x, cu: _run_static_bucket_pass(enc, x, cu)
-
-    def _cpu_build_bucket(
-        feats_u8_np: Any,
-        dtype: torch.dtype,
-        group: Any,
-        window_size: int,
-        tokens_per_chunk: int,
-        window_aftercnn: int,
-        _device: Any,
-    ) -> Any:
-        return _build_bucket_inputs(
-            feats_u8_np,
-            dtype,
-            group,
-            window_size,
-            tokens_per_chunk,
-            window_aftercnn,
-            torch.device("cpu"),
-        )
-
-    patch_mod = "vllm_omni_torchtpu.patches.qwen3omni_thinker"
-    with (
-        patch.object(tiny_audio_encoder, "conv2d1", _TpuDeviceConvProxy()),
-        patch(f"{patch_mod}._build_bucket_inputs", side_effect=_cpu_build_bucket),
-        patch(
-            f"{patch_mod}._get_compiled_bucket_fn",
-            side_effect=_fake_get_compiled,
-        ),
-        patch(
-            f"{patch_mod}.synchronize_tensors",
-            side_effect=lambda _t, wait=True: sync_waits.append(wait),
-        ),
-    ):
-        out = tiny_audio_encoder(
-            torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, 250),
-            torch.tensor([250], dtype=torch.long),
-        )
-    assert out.shape == (33, TINY_AUDIO_CONFIG.output_dim)
-    assert compiled_buckets == ([] if enforce_eager else [8])
-    assert sync_waits == [False]
 
 
 @torch.no_grad()
