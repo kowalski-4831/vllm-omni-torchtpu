@@ -39,6 +39,7 @@ TODO(vllm-project/vllm-omni-torchtpu#73): update or retire on vLLM-Omni >= 0.33.
 
 from __future__ import annotations
 
+import functools
 import types
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -100,16 +101,17 @@ def _pad_cu_seqlens(
     ).to(device=device)
 
 
+@functools.cache
 def _validate_audio_window_config(
-    encoder: Any, window_size: int, max_bucket: int
+    n_window_infer: int, window_size: int, max_bucket: int
 ) -> int:
     """Validate ``n_window_infer`` alignment and return chunks per attention window."""
-    if encoder.n_window_infer <= 0 or encoder.n_window_infer % window_size != 0:
+    if n_window_infer <= 0 or n_window_infer % window_size != 0:
         raise ValueError(
-            f"n_window_infer ({encoder.n_window_infer}) must be a positive multiple "
+            f"n_window_infer ({n_window_infer}) must be a positive multiple "
             f"of 2 * n_window ({window_size})."
         )
-    chunks_per_attn_window = encoder.n_window_infer // window_size
+    chunks_per_attn_window = n_window_infer // window_size
     if max_bucket % chunks_per_attn_window != 0:
         raise ValueError(
             f"max_bucket ({max_bucket}) must be divisible by "
@@ -389,7 +391,7 @@ def _padded_audio_forward(
     window_size = self.n_window * 2
     max_bucket = _AUDIO_CHUNK_BUCKETS[-1]
     chunks_per_attn_window = _validate_audio_window_config(
-        self, window_size, max_bucket
+        self.n_window_infer, window_size, max_bucket
     )
 
     feature_lens_list, chunk_nums, aftercnn_lens_list, tokens_per_chunk = (

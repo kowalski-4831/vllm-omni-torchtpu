@@ -41,6 +41,7 @@ from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
     _QWEN3_OMNI_ARCHS,
     _get_compiled_bucket_fn,
     _padded_audio_forward,
+    _validate_audio_window_config,
     maybe_patch_qwen3_omni_thinker,
 )
 
@@ -311,6 +312,22 @@ def test_audio_encoder_static_bucketing_and_packing(
     finally:
         for handle in handles:
             handle.remove()
+
+
+@torch.no_grad()
+def test_audio_window_config_validated_once(
+    patched_audio_encoder: None,
+    tiny_audio_encoder: Qwen3OmniMoeAudioEncoder,
+) -> None:
+    """Verify window config validation is cached across repeated forwards."""
+    _validate_audio_window_config.cache_clear()
+    feats = torch.zeros(TINY_AUDIO_CONFIG.num_mel_bins, 250)
+    lens = torch.tensor([250], dtype=torch.long)
+    tiny_audio_encoder(feats, lens)
+    tiny_audio_encoder(feats, lens)
+    info = _validate_audio_window_config.cache_info()
+    assert info.misses == 1
+    assert info.hits == 1
 
 
 def test_compiled_bucket_fn_caches_per_encoder_and_bucket(
