@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
 import torch
@@ -54,16 +55,16 @@ AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
 # ([50], [79]), multi-clip packing ([800, 801], [801, 800], [2000, 2000]), and
 # >128 multi-pass splits with dead-segment isolation ([12801, 200], [25601, 200]).
 PARITY_CASES = [
-    pytest.param([50], {8}, id="50"),
-    pytest.param([79], {8}, id="79"),
-    pytest.param([800], {8}, id="800"),
-    pytest.param([801], {16}, id="801"),
-    pytest.param([800, 801], {32}, id="800_801"),
-    pytest.param([801, 800], {32}, id="801_800"),
-    pytest.param([2000, 2000], {64}, id="2000_2000"),
-    pytest.param([12800], {128}, id="12800"),
-    pytest.param([12801, 200], {128, 8}, id="12801_200"),
-    pytest.param([25601, 200], {128, 8}, id="25601_200"),
+    pytest.param([50], [8], id="50"),
+    pytest.param([79], [8], id="79"),
+    pytest.param([800], [8], id="800"),
+    pytest.param([801], [16], id="801"),
+    pytest.param([800, 801], [32], id="800_801"),
+    pytest.param([801, 800], [32], id="801_800"),
+    pytest.param([2000, 2000], [64], id="2000_2000"),
+    pytest.param([12800], [128], id="12800"),
+    pytest.param([12801, 200], [128, 8], id="12801_200"),
+    pytest.param([25601, 200], [128, 128, 8], id="25601_200"),
 ]
 
 # (max relative L2, max abs) vs float32 HF CPU reference on TPU v6e and v7x.
@@ -72,6 +73,28 @@ LAYER_LIMITS = (8.0e-3, 5.5e-2)
 END_TO_END_LIMITS = (1.5e-2, 3.5e-3)
 
 _PATCHED_ATTRS = ("forward", "_tpu_enforce_eager")
+
+
+class _TrackingBuckets(dict[int, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]]):
+    """Dict subclass recording each compiled bucket key used during a forward call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.used: list[int] = []
+
+    def get(self, key: int, default: Any = None) -> Any:
+        val = super().get(key, default)
+        if val is not None:
+            self.used.append(key)
+        return val
+
+    def __setitem__(
+        self,
+        key: int,
+        value: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> None:
+        self.used.append(key)
+        super().__setitem__(key, value)
 
 
 def _make_mel_features(n_frames: int, seed: int = 0) -> torch.Tensor:
@@ -109,6 +132,7 @@ def encoders(
         loaded = tpu.load_weights(ref.named_parameters())
         assert_all_loaded(loaded, tpu)
         tpu = tpu.to(device="tpu", dtype=torch.bfloat16)
+        tpu._tpu_compiled_buckets = _TrackingBuckets()
         yield tpu, ref, upstream_forward
 
 
@@ -177,7 +201,9 @@ def test_audio_encoder_layer_matches_cpu_reference(encoders) -> None:
 @pytest.mark.parametrize(("clip_lengths", "expected_buckets"), PARITY_CASES)
 @torch.no_grad()
 def test_audio_encoder_matches_cpu_reference(
-    encoders, clip_lengths: list[int], expected_buckets: set[int]
+    encoders,
+    clip_lengths: list[int],
+    expected_buckets: list[int],
 ) -> None:
     tpu, ref, _ = encoders
     features = torch.cat(
@@ -187,6 +213,7 @@ def test_audio_encoder_matches_cpu_reference(
     ref_lens = torch.tensor(clip_lengths, dtype=torch.long)
     reference = ref(features, ref_lens).last_hidden_state
 
+    tpu._tpu_compiled_buckets.used.clear()
     feats_tpu = features.to(device="tpu", dtype=torch.bfloat16)
     feature_lens = torch.tensor(clip_lengths, dtype=torch.long, device="tpu")
     aftercnn_lens = _get_feat_extract_output_lengths(feature_lens)
@@ -195,7 +222,8 @@ def test_audio_encoder_matches_cpu_reference(
     expected_tokens = int(_get_feat_extract_output_lengths(ref_lens).sum())
     assert out.device.type == "tpu"
     assert out.shape == (expected_tokens, AUDIO_CONFIG.output_dim)
-    assert expected_buckets.issubset(getattr(tpu, "_tpu_compiled_buckets", {}))
+    assert tpu._tpu_compiled_buckets.used == expected_buckets
+    assert set(expected_buckets).issubset(tpu._tpu_compiled_buckets)
     assert_parity(
         out,
         reference,
